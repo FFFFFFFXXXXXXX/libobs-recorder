@@ -134,8 +134,14 @@ impl InpRecorder {
         }
 
         // CREATE OUTPUT
+        //
+        // `muxer_settings` enables fragmented MP4 (moov atom written up
+        // front instead of finalized at stop time) so a crash mid-recording
+        // still leaves a playable file instead of a truncated, unreadable
+        // one. ninja-recorder fork: see DEVELOPMENT.md §2.2.
         let mut data = ObsData::new();
         data.set_string("path", "./recording.mp4");
+        data.set_string("muxer_settings", "movflags=frag_keyframe+empty_moov+default_base_moof");
         let output =
             unsafe { libobs_sys::obs_output_create(get.c_str("ffmpeg_muxer"), OUTPUT, data.as_ptr(), null_mut()) };
 
@@ -164,13 +170,22 @@ impl InpRecorder {
         }
 
         // CREATE VIDEO SOURCE
+        //
+        // ninja-recorder fork: upstream uses `game_capture`, which hooks
+        // (DLL-injects) the target process to read its swapchain. That is
+        // exactly the behavior Riot Vanguard's kernel anti-cheat exists to
+        // detect and can flag accounts for. We use `window_capture` forced
+        // to method=2 (Windows.Graphics.Capture) instead: DWM composited-
+        // frame capture, no injection, no hooks. See DEVELOPMENT.md §1.1/§2.2.
         let mut data = ObsData::new();
-        data.set_string("capture_mode", "window");
         data.set_string("window", "");
-        data.set_bool("capture_cursor", true);
+        data.set_int("method", 2i64); // METHOD_WGC (obs-studio plugins/win-capture/window-capture.c)
+        data.set_int("priority", 2i64); // WINDOW_PRIORITY_EXE — match by process name, locale-independent
+        data.set_bool("cursor", true);
+        data.set_bool("client_area", true);
         let video_source = unsafe {
             libobs_sys::obs_source_create(
-                get.c_str("game_capture"),
+                get.c_str("window_capture"),
                 VIDEO_SOURCE,
                 data.as_ptr(),
                 std::ptr::null_mut(),
@@ -497,6 +512,7 @@ impl InpRecorder {
         // set output_path
         let mut data = ObsData::new();
         data.set_string("path", &settings.output_path);
+        data.set_string("muxer_settings", "movflags=frag_keyframe+empty_moov+default_base_moof");
         unsafe { libobs_sys::obs_output_update(self.output.as_ptr(), data.as_ptr()) };
 
         // set video encoder
@@ -522,9 +538,15 @@ impl InpRecorder {
         let old_encoder = self.video_encoder.replace(new_video_encoder);
         unsafe { libobs_sys::obs_encoder_release(old_encoder.as_ptr()) };
 
-        // set video source (window)
+        // set video source (window) — ninja-recorder fork: keep forcing WGC
+        // (method=2) and cursor/client_area on every reconfigure, same as
+        // `init_internal`. See the CREATE VIDEO SOURCE comment above.
         let mut data = ObsData::new();
         data.set_string("window", settings.window.get_libobs_window_id());
+        data.set_int("method", 2i64);
+        data.set_int("priority", 2i64);
+        data.set_bool("cursor", true);
+        data.set_bool("client_area", true);
         unsafe { libobs_sys::obs_source_update(self.video_source.as_ptr(), data.as_ptr()) };
 
         // set audio sources

@@ -1,5 +1,12 @@
 # libobs-recorder
 
+**Fork for [ninja-recorder](https://github.com/NinjaGoldfinch/ninja-recorder):** upstream captures via the
+`game_capture` plugin, which DLL-injects the target process. That's incompatible with games running under
+kernel-level anti-cheat (Riot Vanguard flags/bans for exactly this). This fork switches video capture to
+`window_capture` forced to `method=2` (Windows.Graphics.Capture) — DWM composited-frame capture, no injection —
+and enables fragmented MP4 output so a crash mid-recording doesn't corrupt the file. See the diff against
+upstream for the exact change.
+
 **NEWEST VERSION AVAILABLE: 32.0.4**  
 **OLD VERSIONS ARE AVAILABLE BY COMPILING WITH THE LIBOBS_RECORDER_VERSION ENVIRONMENT VARIABLE SET TO THE DESIRED VERSION**
 

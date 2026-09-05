@@ -1,5 +1,5 @@
 pub use adapter::{Adapter, AdapterId, AdapterType};
-pub use audio::AudioSource;
+pub use audio::{AudioSource, AudioTrack, AudioTrackSource};
 pub use encoders::Encoder;
 pub use framerate::Framerate;
 pub use rate_control::RateControl;
@@ -25,6 +25,14 @@ pub struct RecorderSettings {
     pub(crate) framerate: Option<Framerate>,
     pub(crate) rate_control: Option<RateControl>,
     pub(crate) audio_source: Option<AudioSource>,
+    /// ninja-recorder fork: multi-track audio. When set, this wins over
+    /// `audio_source` — each entry becomes its own track in the output file.
+    /// `#[serde(default)]` so an older `extprocess_recorder.exe` can still
+    /// parse settings from a newer host (it will fall back to
+    /// `audio_source`), which matters because the worker binary is staged
+    /// out-of-band from the app that talks to it.
+    #[serde(default)]
+    pub(crate) audio_tracks: Option<Vec<AudioTrack>>,
     pub(crate) encoder: Option<Encoder>,
 }
 
@@ -51,6 +59,7 @@ impl RecorderSettings {
             framerate: None,
             rate_control: None,
             audio_source: None,
+            audio_tracks: None,
             encoder: None,
         }
     }
@@ -109,6 +118,43 @@ impl RecorderSettings {
 
     pub fn get_audio_source(&self) -> Option<&AudioSource> {
         self.audio_source.as_ref()
+    }
+
+    pub fn set_audio_tracks(&mut self, tracks: Vec<AudioTrack>) {
+        self.audio_tracks = Some(tracks);
+    }
+
+    pub fn get_audio_tracks(&self) -> Option<&[AudioTrack]> {
+        self.audio_tracks.as_deref()
+    }
+
+    /// The tracks to record, resolving the legacy `audio_source` field for
+    /// callers that haven't moved to `audio_tracks`. One place so the
+    /// recorder never has to know which of the two the caller used.
+    pub(crate) fn resolved_audio_tracks(&self) -> Vec<AudioTrack> {
+        if let Some(tracks) = &self.audio_tracks {
+            return tracks.clone();
+        }
+        let one = |name: &str, source| AudioTrack {
+            name: name.to_string(),
+            sources: vec![source],
+        };
+        match self.audio_source.unwrap_or(AudioSource::APPLICATION) {
+            AudioSource::NONE => Vec::new(),
+            AudioSource::APPLICATION => {
+                vec![one("Application", AudioTrackSource::Application { exe: None })]
+            }
+            AudioSource::SYSTEM => vec![one("Desktop", AudioTrackSource::Output { device_id: None })],
+            // Historically a single mixdown of desktop + mic, so it stays
+            // one track rather than silently becoming two.
+            AudioSource::ALL => vec![AudioTrack {
+                name: "All".to_string(),
+                sources: vec![
+                    AudioTrackSource::Output { device_id: None },
+                    AudioTrackSource::Input { device_id: None },
+                ],
+            }],
+        }
     }
 
     pub fn set_encoder(&mut self, encoder: Encoder) {

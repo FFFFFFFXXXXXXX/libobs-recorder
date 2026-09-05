@@ -135,7 +135,11 @@ impl Recorder {
     }
 
     pub fn is_recording(&mut self) -> Result<bool> {
-        match self.recorder.send(IpcCommand::StopRecording) {
+        // ninja-recorder fork: was `StopRecording`, which meant asking
+        // whether a recording was running *ended* it — and the response
+        // arm below only matches `Recording(..)`, so the caller then got a
+        // spurious error on top of the lost recording.
+        match self.recorder.send(IpcCommand::IsRecording) {
             IpcResponse::Recording(recording) => Ok(recording),
             IpcResponse::Err(e) => Err(Box::new(Error::Recorder(e))),
             _ => Err(Box::new(Error::ShouldNeverHappenNotifyMe)),

@@ -7,7 +7,10 @@ use std::sync::OnceLock;
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-use crate::settings::{Adapter, AdapterId, AudioSource, Encoder, Framerate, RateControl, RecorderSettings, Resolution};
+use crate::settings::{
+    Adapter, AdapterId, AudioTrackSource, Encoder, Framerate, RateControl, RecorderSettings,
+    Resolution,
+};
 use get::Get;
 use obs_data::ObsData;
 
@@ -27,17 +30,42 @@ const DEFAULT_PLUGIN_DATA_PATH: &str = "./data/obs-plugins/%module%/";
 // define null terminated libobs object names for ffi
 const OUTPUT: *const i8 = c"output".as_ptr().cast();
 const VIDEO_ENCODER: *const i8 = c"video_encoder".as_ptr().cast();
-const AUDIO_ENCODER: *const i8 = c"audio_encoder".as_ptr().cast();
 const VIDEO_SOURCE: *const i8 = c"video_source".as_ptr().cast();
-const AUDIO_SOURCE1: *const i8 = c"audio_source1".as_ptr().cast();
-const AUDIO_SOURCE2: *const i8 = c"audio_source2".as_ptr().cast();
-const AUDIO_SOURCE3: *const i8 = c"audio_source3".as_ptr().cast();
+
+// ninja-recorder fork: one AAC encoder per output track, and a fourth audio
+// source for capturing a *named* application (Discord) separately from the
+// captured window's own audio.
+//
+// `obs_audio_encoder_create` takes its mixer index at creation and there is
+// no setter, so encoder `i` permanently reads mix `i`. That fixes the whole
+// scheme: encoder i <-> mix i <-> output track i, and what varies per
+// recording is which sources feed which mix (a bitmask), not the wiring.
+const MAX_TRACKS: usize = 4;
+const AUDIO_ENCODER_NAMES: [*const i8; MAX_TRACKS] = [
+    c"audio_encoder0".as_ptr().cast(),
+    c"audio_encoder1".as_ptr().cast(),
+    c"audio_encoder2".as_ptr().cast(),
+    c"audio_encoder3".as_ptr().cast(),
+];
+
+/// Index into `InpRecorder::audio_sources`, and the offset from
+/// `AUDIO_CHANNEL_FIRST` for each one's libobs output channel.
+const SOURCE_WINDOW_APP: usize = 0;
+const SOURCE_OUTPUT: usize = 1;
+const SOURCE_INPUT: usize = 2;
+const SOURCE_NAMED_APP: usize = 3;
+const NUM_AUDIO_SOURCES: usize = 4;
+
+const AUDIO_SOURCE_NAMES: [*const i8; NUM_AUDIO_SOURCES] = [
+    c"audio_source1".as_ptr().cast(),
+    c"audio_source2".as_ptr().cast(),
+    c"audio_source3".as_ptr().cast(),
+    c"audio_source4".as_ptr().cast(),
+];
 
 // libobs output channel assignments
 const VIDEO_CHANNEL: u32 = 0;
-const AUDIO_CHANNEL1: u32 = 1;
-const AUDIO_CHANNEL2: u32 = 2;
-const AUDIO_CHANNEL3: u32 = 3;
+const AUDIO_CHANNEL_FIRST: u32 = 1;
 
 static LIBOBS_THREAD: OnceLock<ThreadId> = OnceLock::new();
 static LIBOBS_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -57,11 +85,9 @@ type PhantomUnsend = std::marker::PhantomData<*mut ()>;
 pub struct InpRecorder {
     output: NonNull<libobs_sys::obs_output>,
     video_encoder: Cell<NonNull<libobs_sys::obs_encoder>>,
-    audio_encoder: NonNull<libobs_sys::obs_encoder>,
+    audio_encoders: [NonNull<libobs_sys::obs_encoder>; MAX_TRACKS],
     video_source: NonNull<libobs_sys::obs_source>,
-    audio_source1: NonNull<libobs_sys::obs_source>,
-    audio_source2: NonNull<libobs_sys::obs_source>,
-    audio_source3: NonNull<libobs_sys::obs_source>,
+    audio_sources: [NonNull<libobs_sys::obs_source>; NUM_AUDIO_SOURCES],
 
     _phantom: std::marker::PhantomData<(PhantomUnsend, PhantomUnsync)>,
 }
@@ -193,55 +219,87 @@ impl InpRecorder {
         };
         unsafe { libobs_sys::obs_set_output_source(VIDEO_CHANNEL, video_source) };
 
-        // CREATE AUDIO ENCODER
-        let mut data = ObsData::new();
-        data.set_int("bitrate", 160);
-        let audio_encoder = unsafe {
-            libobs_sys::obs_audio_encoder_create(get.c_str("ffmpeg_aac"), AUDIO_ENCODER, data.as_ptr(), 0, null_mut())
-        };
-        unsafe {
-            libobs_sys::obs_encoder_set_audio(audio_encoder, libobs_sys::obs_get_audio());
-            libobs_sys::obs_output_set_audio_encoder(
-                output,
-                audio_encoder,
-                0, // ignored since we only have 1 output
-            );
+        // CREATE AUDIO ENCODERS
+        //
+        // ninja-recorder fork: one per output track instead of one shared
+        // mixdown. The 4th argument is the mixer index, and libobs offers no
+        // setter for it — so this binding is permanent and encoder `i` is
+        // track `i` for the life of the process. Which sources reach a given
+        // track is decided per-recording in `configure` by bitmask instead.
+        for (i, name) in AUDIO_ENCODER_NAMES.iter().enumerate() {
+            let mut data = ObsData::new();
+            data.set_int("bitrate", 160);
+            let encoder = unsafe {
+                libobs_sys::obs_audio_encoder_create(
+                    get.c_str("ffmpeg_aac"),
+                    *name,
+                    data.as_ptr(),
+                    i, // mixer index == output track index
+                    null_mut(),
+                )
+            };
+            if encoder.is_null() {
+                return Err("failed to create an audio encoder");
+            }
+            unsafe { libobs_sys::obs_encoder_set_audio(encoder, libobs_sys::obs_get_audio()) };
         }
 
-        // CREATE AUDIO SOURCE 1
+        // Bind track 0 up front so a caller that never calls `configure`
+        // still records audio, as it did before multi-track existed.
         unsafe {
-            libobs_sys::obs_source_create(
-                get.c_str("wasapi_process_output_capture"),
-                AUDIO_SOURCE1,
-                null_mut(),
-                null_mut(),
-            )
-        };
+            let encoder = libobs_sys::obs_get_encoder_by_name(AUDIO_ENCODER_NAMES[0]);
+            libobs_sys::obs_output_set_audio_encoder(output, encoder, 0);
+        }
 
-        // CREATE AUDIO SOURCE 2
-        let mut data = ObsData::new();
-        data.set_string("device_id", "default");
-        let audio_source2 = unsafe {
-            libobs_sys::obs_source_create(
-                get.c_str("wasapi_output_capture"),
-                AUDIO_SOURCE2,
-                data.as_ptr(),
-                null_mut(),
-            )
-        };
-        unsafe { libobs_sys::obs_set_output_source(AUDIO_CHANNEL2, audio_source2) };
-
-        // CREATE AUDIO SOURCE 3
-        let mut data = ObsData::new();
-        data.set_string("device_id", "default");
-        unsafe {
-            libobs_sys::obs_source_create(
-                get.c_str("wasapi_input_capture"),
-                AUDIO_SOURCE3,
-                data.as_ptr(),
-                null_mut(),
-            )
-        };
+        // CREATE AUDIO SOURCES
+        //
+        // Four, in `SOURCE_*` order: the captured window's own audio, desktop
+        // loopback, an input device, and a *named* application (Discord).
+        // The last is the fork's addition — one process-capture source can
+        // only follow one target, so capturing game and Discord separately
+        // needs two.
+        //
+        // `priority = 2` is WINDOW_PRIORITY_EXE: match by executable, not by
+        // window title. Upstream left this unset on the process-capture
+        // source while setting it on the *video* source, which means game
+        // audio silently failed to match on a non-English client. Discord
+        // needs it for a different reason — it retitles itself to whatever
+        // channel is open.
+        //
+        // A null here is not fatal on its own: `wasapi_process_output_capture`
+        // needs Win10 2004+ and is still flagged beta in OBS 30.x, and a
+        // machine without it should lose per-app audio, not all recording.
+        // `get_handle` is what turns a missing source into a hard error, so
+        // report it here where the reason is still known.
+        for (i, name) in AUDIO_SOURCE_NAMES.iter().enumerate() {
+            let mut data = ObsData::new();
+            let id = match i {
+                SOURCE_WINDOW_APP | SOURCE_NAMED_APP => {
+                    data.set_int("priority", 2i64);
+                    "wasapi_process_output_capture"
+                }
+                SOURCE_OUTPUT => {
+                    data.set_string("device_id", "default");
+                    "wasapi_output_capture"
+                }
+                _ => {
+                    data.set_string("device_id", "default");
+                    "wasapi_input_capture"
+                }
+            };
+            let source = unsafe {
+                libobs_sys::obs_source_create(get.c_str(id), *name, data.as_ptr(), null_mut())
+            };
+            if source.is_null() {
+                eprintln!("[libobs] audio source '{id}' is unavailable on this system");
+                return Err("failed to create an audio source");
+            }
+            // libobs defaults `audio_mixers` to 0xFF — every mix. Left
+            // alone, each source would land on every track and all four
+            // tracks would be identical. `configure` sets the real masks;
+            // silence them until it does.
+            unsafe { libobs_sys::obs_source_set_audio_mixers(source, 0) };
+        }
 
         Ok(())
     }
@@ -256,27 +314,27 @@ impl InpRecorder {
                 NonNull::new(libobs_sys::obs_get_encoder_by_name(VIDEO_ENCODER))
                     .ok_or("got nullpointer instead of video encoder")?,
             );
-            let audio_encoder = NonNull::new(libobs_sys::obs_get_encoder_by_name(AUDIO_ENCODER))
-                .ok_or("got nullpointer instead of audio encoder")?;
+            let mut audio_encoders = [NonNull::dangling(); MAX_TRACKS];
+            for (i, name) in AUDIO_ENCODER_NAMES.iter().enumerate() {
+                audio_encoders[i] = NonNull::new(libobs_sys::obs_get_encoder_by_name(*name))
+                    .ok_or("got nullpointer instead of an audio encoder")?;
+            }
             let video_source = NonNull::new(libobs_sys::obs_get_source_by_name(VIDEO_SOURCE))
                 .ok_or("got nullpointer instead of video source")?;
-            let audio_source1 = NonNull::new(libobs_sys::obs_get_source_by_name(AUDIO_SOURCE1))
-                .ok_or("got nullpointer instead of audio source 1")?;
-            let audio_source2 = NonNull::new(libobs_sys::obs_get_source_by_name(AUDIO_SOURCE2))
-                .ok_or("got nullpointer instead of audio source2")?;
-            let audio_source3 = NonNull::new(libobs_sys::obs_get_source_by_name(AUDIO_SOURCE3))
-                .ok_or("got nullpointer instead of audio source3")?;
+            let mut audio_sources = [NonNull::dangling(); NUM_AUDIO_SOURCES];
+            for (i, name) in AUDIO_SOURCE_NAMES.iter().enumerate() {
+                audio_sources[i] = NonNull::new(libobs_sys::obs_get_source_by_name(*name))
+                    .ok_or("got nullpointer instead of an audio source")?;
+            }
 
             Self::increment_refcount();
 
             Ok(Self {
                 output,
                 video_encoder,
-                audio_encoder,
+                audio_encoders,
                 video_source,
-                audio_source1,
-                audio_source2,
-                audio_source3,
+                audio_sources,
                 _phantom: std::marker::PhantomData,
             })
         }
@@ -549,35 +607,111 @@ impl InpRecorder {
         data.set_bool("client_area", true);
         unsafe { libobs_sys::obs_source_update(self.video_source.as_ptr(), data.as_ptr()) };
 
-        // set audio sources
-        let audio_setting = settings.audio_source.unwrap_or(AudioSource::APPLICATION);
+        // SET AUDIO SOURCES AND TRACKS
+        //
+        // ninja-recorder fork: this used to route one `AudioSource` onto one
+        // mixed-down track. It now walks the requested track list and builds
+        // a per-source mixer bitmask — bit N set means "feed track N".
+        //
+        // A source can feed several mixes at once, which is what makes the
+        // combined-mix-plus-stems layout cheap: game audio on both track 0
+        // and track 1 is one extra bit, not a second capture.
+        let tracks = settings.resolved_audio_tracks();
+        let tracks = &tracks[..tracks.len().min(MAX_TRACKS)];
 
-        // audio source 1
-        let audio_source1 = match audio_setting {
-            AudioSource::APPLICATION => {
-                let mut data = ObsData::new();
-                data.set_string("window", settings.window.get_libobs_window_id());
-                unsafe { libobs_sys::obs_source_update(self.audio_source1.as_ptr(), data.as_ptr()) };
-
-                self.audio_source1.as_ptr()
+        let mut mixers = [0u32; NUM_AUDIO_SOURCES];
+        for (track_idx, track) in tracks.iter().enumerate() {
+            let bit = 1u32 << track_idx;
+            for source in &track.sources {
+                let source_idx = match source {
+                    AudioTrackSource::Application { exe } => {
+                        // `None` follows the window being captured; `Some`
+                        // targets another process (Discord). They are
+                        // different source objects because one process
+                        // capture can only follow one target.
+                        let (idx, window) = match exe {
+                            None => (
+                                SOURCE_WINDOW_APP,
+                                settings.window.get_libobs_window_id().to_string(),
+                            ),
+                            // The process-capture source matches on the
+                            // executable field of libobs' title:class:exe
+                            // window id, and `priority = 2` (set at
+                            // creation) makes that the field it uses.
+                            Some(exe) => (SOURCE_NAMED_APP, format!("::{exe}")),
+                        };
+                        let mut data = ObsData::new();
+                        data.set_string("window", &window);
+                        data.set_int("priority", 2i64);
+                        unsafe {
+                            libobs_sys::obs_source_update(
+                                self.audio_sources[idx].as_ptr(),
+                                data.as_ptr(),
+                            )
+                        };
+                        idx
+                    }
+                    AudioTrackSource::Output { device_id } => {
+                        let mut data = ObsData::new();
+                        data.set_string("device_id", device_id.as_deref().unwrap_or("default"));
+                        unsafe {
+                            libobs_sys::obs_source_update(
+                                self.audio_sources[SOURCE_OUTPUT].as_ptr(),
+                                data.as_ptr(),
+                            )
+                        };
+                        SOURCE_OUTPUT
+                    }
+                    AudioTrackSource::Input { device_id } => {
+                        let mut data = ObsData::new();
+                        data.set_string("device_id", device_id.as_deref().unwrap_or("default"));
+                        unsafe {
+                            libobs_sys::obs_source_update(
+                                self.audio_sources[SOURCE_INPUT].as_ptr(),
+                                data.as_ptr(),
+                            )
+                        };
+                        SOURCE_INPUT
+                    }
+                };
+                mixers[source_idx] |= bit;
             }
-            _ => null_mut(),
-        };
-        unsafe { libobs_sys::obs_set_output_source(AUDIO_CHANNEL1, audio_source1) };
 
-        // audio source 2
-        let audio_source2 = match audio_setting {
-            AudioSource::SYSTEM | AudioSource::ALL => self.audio_source2.as_ptr(),
-            _ => null_mut(),
-        };
-        unsafe { libobs_sys::obs_set_output_source(AUDIO_CHANNEL2, audio_source2) };
+            // Becomes the stream's `title` metadata in the mp4, so the
+            // tracks are labelled for anyone opening the file in a normal
+            // player rather than only inside our own review UI.
+            unsafe {
+                libobs_sys::obs_encoder_set_name(
+                    self.audio_encoders[track_idx].as_ptr(),
+                    get.c_str(track.name.as_str()),
+                )
+            };
+        }
 
-        // audio source 3
-        let audio_source3 = match audio_setting {
-            AudioSource::ALL => self.audio_source3.as_ptr(),
-            _ => null_mut(),
-        };
-        unsafe { libobs_sys::obs_set_output_source(AUDIO_CHANNEL3, audio_source3) };
+        for (i, mask) in mixers.iter().enumerate() {
+            let source = self.audio_sources[i].as_ptr();
+            unsafe { libobs_sys::obs_source_set_audio_mixers(source, *mask) };
+            // Detach unused sources from their channel entirely — a source
+            // with an empty mixer mask still runs (and holds its device)
+            // otherwise.
+            let attached = if *mask != 0 { source } else { null_mut() };
+            unsafe {
+                libobs_sys::obs_set_output_source(AUDIO_CHANNEL_FIRST + i as u32, attached)
+            };
+        }
+
+        // Bind encoders densely from track 0 and null the tail. This is not
+        // cosmetic: libobs' `num_audio_mixes` walks the output's encoder
+        // array and stops at the first null, so a gap silently truncates the
+        // recording to one track.
+        for i in 0..MAX_TRACKS {
+            let encoder = if i < tracks.len() {
+                self.audio_encoders[i].as_ptr()
+            } else {
+                null_mut()
+            };
+            unsafe { libobs_sys::obs_output_set_audio_encoder(self.output.as_ptr(), encoder, i) };
+        }
 
         println!("configured");
 
@@ -618,10 +752,12 @@ impl Drop for InpRecorder {
             libobs_sys::obs_encoder_release(self.video_encoder.get().as_ptr());
             libobs_sys::obs_source_release(self.video_source.as_ptr());
             // audio
-            libobs_sys::obs_encoder_release(self.audio_encoder.as_ptr());
-            libobs_sys::obs_source_release(self.audio_source1.as_ptr());
-            libobs_sys::obs_source_release(self.audio_source2.as_ptr());
-            libobs_sys::obs_source_release(self.audio_source3.as_ptr());
+            for encoder in self.audio_encoders {
+                libobs_sys::obs_encoder_release(encoder.as_ptr());
+            }
+            for source in self.audio_sources {
+                libobs_sys::obs_source_release(source.as_ptr());
+            }
 
             println!("drop bnum_allocs: {}", libobs_sys::bnum_allocs());
         }

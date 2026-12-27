@@ -122,47 +122,225 @@ impl Drop for IpcLinkMaster {
     }
 }
 
-pub struct IpcLinkSlave<'a> {
-    tx: BufWriter<StdoutLock<'a>>,
-    rx: BufReader<StdinLock<'a>>,
+/// Why [`IpcLinkSlave::respond`] stopped serving commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum SlaveExit {
+    /// The master sent [`IpcCommand::Exit`] and the handler accepted it.
+    Exit,
+    /// The IPC pipe closed underneath the loop: EOF on the command stream, or an
+    /// error reading it or writing a response. The master is gone, typically
+    /// because its process was closed or killed (an installer closing the app,
+    /// for one), so nothing is listening and nothing will send
+    /// [`IpcCommand::Shutdown`]. The caller should release whatever it holds and
+    /// exit normally.
+    Disconnected,
+}
+
+pub struct IpcLinkSlave<R = BufReader<StdinLock<'static>>, W = BufWriter<StdoutLock<'static>>> {
+    tx: W,
+    rx: R,
     buffer: String,
 }
 
-impl IpcLinkSlave<'_> {
+impl IpcLinkSlave {
+    /// A slave talking to its master over this process's stdin and stdout.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_io(BufReader::new(io::stdin().lock()), BufWriter::new(io::stdout().lock()))
+    }
+}
+
+impl<R: BufRead, W: Write> IpcLinkSlave<R, W> {
+    /// A slave reading commands from `rx` and writing responses to `tx`.
+    pub fn with_io(rx: R, tx: W) -> Self {
         Self {
-            tx: BufWriter::new(io::stdout().lock()),
-            rx: BufReader::new(io::stdin().lock()),
+            tx,
+            rx,
             buffer: String::with_capacity(512),
         }
     }
 
-    pub fn respond(&mut self, mut handler: impl FnMut(IpcCommand) -> Option<IpcResponse>) {
+    /// Serves commands until the handler returns `None` (in answer to
+    /// [`IpcCommand::Exit`]) or the pipe to the master closes.
+    ///
+    /// Never panics on the pipe: a closed or failing pipe returns
+    /// [`SlaveExit::Disconnected`], and a line that isn't a valid command is
+    /// answered with [`IpcResponse::Err`] and skipped.
+    pub fn respond(&mut self, mut handler: impl FnMut(IpcCommand) -> Option<IpcResponse>) -> SlaveExit {
         loop {
-            let cmd = serde_json::from_str(self.read_line()).unwrap();
+            let line = match self.read_line() {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(_) => return SlaveExit::Disconnected,
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
 
-            let Some(response) = handler(cmd) else { break };
-            _ = serde_json::to_writer::<_, IpcResponse>(&mut self.tx, &response);
-            _ = self.tx.write(b"\n");
-            _ = self.tx.flush();
+            let response = match serde_json::from_str::<IpcCommand>(line) {
+                Ok(cmd) => match handler(cmd) {
+                    Some(response) => response,
+                    None => break,
+                },
+                Err(e) => IpcResponse::Err(format!("invalid command: {e}")),
+            };
+            if self.write_response(&response).is_err() {
+                return SlaveExit::Disconnected;
+            }
         }
 
-        // Send one last IpcResponse::Ok because the other side is waiting for a response to IpcCommand::Exit
-        _ = serde_json::to_writer::<_, IpcResponse>(&mut self.tx, &IpcResponse::Ok);
-        _ = self.tx.write(b"\n");
-        _ = self.tx.flush();
+        // Send one last IpcResponse::Ok because the other side is waiting for a response to IpcCommand::Exit.
+        // The master may already have stopped reading, so a failure here is not an error.
+        _ = self.write_response(&IpcResponse::Ok);
+        SlaveExit::Exit
     }
 
-    fn read_line(&mut self) -> &str {
+    fn write_response(&mut self, response: &IpcResponse) -> io::Result<()> {
+        serde_json::to_writer(&mut self.tx, response)?;
+        self.tx.write_all(b"\n")?;
+        self.tx.flush()
+    }
+
+    /// `Ok(None)` on EOF, i.e. the master closed its end of the pipe.
+    fn read_line(&mut self) -> io::Result<Option<&str>> {
         self.buffer.clear();
-        self.rx.read_line(&mut self.buffer).unwrap();
-        &self.buffer
+        match self.rx.read_line(&mut self.buffer)? {
+            0 => Ok(None),
+            _ => Ok(Some(&self.buffer)),
+        }
     }
 }
 
-impl Default for IpcLinkSlave<'_> {
+impl Default for IpcLinkSlave {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A writer whose peer has gone away, like stdout after the master exits.
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    fn line(cmd: &IpcCommand) -> String {
+        serde_json::to_string(cmd).unwrap() + "\n"
+    }
+
+    fn responses(out: &[u8]) -> Vec<IpcResponse> {
+        std::str::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn eof_before_any_command_is_a_disconnect() {
+        let mut out = Vec::new();
+        let mut calls = 0;
+        let exit = IpcLinkSlave::with_io(io::empty(), &mut out).respond(|_| {
+            calls += 1;
+            Some(IpcResponse::Ok)
+        });
+
+        assert_eq!(exit, SlaveExit::Disconnected);
+        assert_eq!(calls, 0);
+        assert!(out.is_empty(), "nothing is written to a master that has gone");
+    }
+
+    #[test]
+    fn eof_after_commands_is_a_disconnect() {
+        let input = line(&IpcCommand::IsRecording) + &line(&IpcCommand::StartRecording);
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let exit = IpcLinkSlave::with_io(input.as_bytes(), &mut out).respond(|cmd| {
+            seen.push(format!("{cmd:?}"));
+            Some(IpcResponse::Recording(false))
+        });
+
+        assert_eq!(exit, SlaveExit::Disconnected);
+        assert_eq!(seen, ["IsRecording", "StartRecording"]);
+        assert_eq!(
+            responses(&out),
+            [IpcResponse::Recording(false), IpcResponse::Recording(false)]
+        );
+    }
+
+    #[test]
+    fn eof_in_the_middle_of_a_line_is_a_disconnect() {
+        let mut out = Vec::new();
+        let exit = IpcLinkSlave::with_io(&b"\"IsRec"[..], &mut out).respond(|_| panic!("no command was sent"));
+
+        assert_eq!(exit, SlaveExit::Disconnected);
+        assert_eq!(
+            responses(&out).len(),
+            1,
+            "the partial line is answered as an invalid command"
+        );
+    }
+
+    #[test]
+    fn exit_answers_ok_and_reports_exit() {
+        let input = line(&IpcCommand::Shutdown) + &line(&IpcCommand::Exit) + &line(&IpcCommand::IsRecording);
+        let mut out = Vec::new();
+        let exit = IpcLinkSlave::with_io(input.as_bytes(), &mut out).respond(|cmd| match cmd {
+            IpcCommand::Exit => None,
+            _ => Some(IpcResponse::Ok),
+        });
+
+        assert_eq!(exit, SlaveExit::Exit);
+        assert_eq!(
+            responses(&out),
+            [IpcResponse::Ok, IpcResponse::Ok],
+            "nothing after Exit is read"
+        );
+    }
+
+    #[test]
+    fn an_invalid_line_is_answered_and_skipped() {
+        let input = "not json\n\n".to_string() + &line(&IpcCommand::IsRecording);
+        let mut out = Vec::new();
+        let exit = IpcLinkSlave::with_io(input.as_bytes(), &mut out).respond(|_| Some(IpcResponse::Recording(true)));
+
+        assert_eq!(exit, SlaveExit::Disconnected);
+        let responses = responses(&out);
+        assert!(matches!(&responses[0], IpcResponse::Err(e) if e.starts_with("invalid command")));
+        assert_eq!(
+            responses[1..],
+            [IpcResponse::Recording(true)],
+            "the blank line is not answered"
+        );
+    }
+
+    #[test]
+    fn a_closed_response_pipe_is_a_disconnect() {
+        let input = line(&IpcCommand::IsRecording) + &line(&IpcCommand::IsRecording);
+        let mut calls = 0;
+        let exit = IpcLinkSlave::with_io(input.as_bytes(), ClosedPipe).respond(|_| {
+            calls += 1;
+            Some(IpcResponse::Ok)
+        });
+
+        assert_eq!(exit, SlaveExit::Disconnected);
+        assert_eq!(calls, 1, "the loop stops at the first failed write");
+    }
+
+    #[test]
+    fn the_final_ok_to_a_closed_pipe_does_not_panic() {
+        let input = line(&IpcCommand::Exit);
+        let exit = IpcLinkSlave::with_io(input.as_bytes(), ClosedPipe).respond(|_| None);
+
+        assert_eq!(exit, SlaveExit::Exit);
     }
 }

@@ -4,12 +4,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use intprocess_recorder::InpRecorder;
-use ipc_link::{IpcCommand, IpcLinkSlave, IpcResponse};
+use ipc_link::{IpcCommand, IpcLinkSlave, IpcResponse, SlaveExit};
 
 fn main() {
     let mut recorder = None;
 
-    IpcLinkSlave::new().respond(|cmd| match cmd {
+    let exit = IpcLinkSlave::new().respond(|cmd| match cmd {
         IpcCommand::Init {
             libobs_data_path,
             plugin_bin_path,
@@ -107,4 +107,15 @@ fn main() {
             }
         }
     });
+
+    if exit == SlaveExit::Disconnected {
+        // The master closed the pipe without sending Shutdown and Exit: its process was closed or killed. Nobody
+        // is left to ask, so do what Shutdown would have done - finish the recording so the file is complete,
+        // then shut libobs down - and exit normally. `stop_recording` gives the output three seconds before it
+        // forces it. Every error here is ignored: there is no one to report it to, and the process is leaving.
+        if let Some(mut recorder) = recorder.take() {
+            recorder.stop_recording();
+        }
+        _ = InpRecorder::shutdown();
+    }
 }

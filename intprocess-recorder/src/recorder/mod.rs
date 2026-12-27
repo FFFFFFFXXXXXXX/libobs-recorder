@@ -14,6 +14,22 @@ use crate::settings::{
 use get::Get;
 use obs_data::ObsData;
 
+// Diagnostics go to stdout, which in the worker is the IPC pipe: the master logs any line that isn't a response.
+// `println!` panics when that write fails, and it fails whenever the master has gone away (an installer closing
+// the app, say) - so a line of logging could turn a clean shutdown into a crash. These drop the error instead.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+macro_rules! err_out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod get;
 pub(crate) mod obs_data;
 
@@ -117,14 +133,14 @@ impl InpRecorder {
 
         LIBOBS_THREAD.get_or_init(|| {
             if let Err(e) = Self::init_internal(libobs_data_path, plugin_bin_path, plugin_data_path) {
-                println!("Error initializing libobs: {e}");
+                out!("Error initializing libobs: {e}");
                 panic!("Error initializing libobs: {e}");
             }
 
             thread::current().id()
         });
 
-        println!("libobs {} initialized", libobs_sys::VERSION);
+        out!("libobs {} initialized", libobs_sys::VERSION);
 
         Ok(())
     }
@@ -291,7 +307,7 @@ impl InpRecorder {
                 libobs_sys::obs_source_create(get.c_str(id), *name, data.as_ptr(), null_mut())
             };
             if source.is_null() {
-                eprintln!("[libobs] audio source '{id}' is unavailable on this system");
+                err_out!("[libobs] audio source '{id}' is unavailable on this system");
                 return Err("failed to create an audio source");
             }
             // libobs defaults `audio_mixers` to 0xFF — every mix. Left
@@ -486,7 +502,7 @@ impl InpRecorder {
 
 impl InpRecorder {
     pub fn start_recording(&mut self) -> Result<(), String> {
-        println!("Recording Start: {}", unsafe { libobs_sys::bnum_allocs() });
+        out!("Recording Start: {}", unsafe { libobs_sys::bnum_allocs() });
         if self.is_recording() {
             Ok(()) // already recording
         } else {
@@ -509,7 +525,7 @@ impl InpRecorder {
     pub fn stop_recording(&mut self) {
         if self.is_recording() {
             unsafe { libobs_sys::obs_output_stop(self.output.as_ptr()) }
-            println!("Recording Stop: {}", unsafe { libobs_sys::bnum_allocs() });
+            out!("Recording Stop: {}", unsafe { libobs_sys::bnum_allocs() });
         }
 
         let now = std::time::Instant::now();
@@ -713,7 +729,7 @@ impl InpRecorder {
             unsafe { libobs_sys::obs_output_set_audio_encoder(self.output.as_ptr(), encoder, i) };
         }
 
-        println!("configured");
+        out!("configured");
 
         Ok(())
     }
@@ -759,7 +775,7 @@ impl Drop for InpRecorder {
                 libobs_sys::obs_source_release(source.as_ptr());
             }
 
-            println!("drop bnum_allocs: {}", libobs_sys::bnum_allocs());
+            out!("drop bnum_allocs: {}", libobs_sys::bnum_allocs());
         }
 
         Self::decrement_refcount();
